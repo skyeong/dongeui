@@ -37,6 +37,10 @@ foreach ($p in $old) { Wait-Process -Id $p.ProcessId -Timeout 10 -ErrorAction Si
 $action = New-ScheduledTaskAction -Execute 'powershell.exe' `
     -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$script`""
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+# Watchdog: every 5 minutes start it again if it is not running (IgnoreNew skips it when it is;
+# the tracker's own mutex also prevents a second copy).
+$watchdog = New-ScheduledTaskTrigger -Once -At (Get-Date).Date -RepetitionInterval (New-TimeSpan -Minutes 5)
+$trigger = @($trigger, $watchdog)
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
     -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) `
     -MultipleInstances IgnoreNew

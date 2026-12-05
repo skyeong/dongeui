@@ -1484,6 +1484,12 @@ $mutex = New-Object System.Threading.Mutex($false, 'Global\gaming-time-tracker')
 if (-not $mutex.WaitOne(0)) { Write-Log 'Another tracker instance is running; exiting.'; return }
 
 try {
+    # Ignore Ctrl+C / Ctrl+Break sent to the hidden console, which otherwise kills the
+    # tracker silently (exit 0xC000013A). The scheduled task also restarts it every 5 min.
+    try {
+        Add-Type -Namespace GtCon -Name Native -MemberDefinition '[DllImport("kernel32.dll")] public static extern bool SetConsoleCtrlHandler(IntPtr h, bool add);'
+        [void][GtCon.Native]::SetConsoleCtrlHandler([IntPtr]::Zero, $true)
+    } catch { }
     Initialize-Gui
     # First run (or email never set up): ask once per start. Tracking works without email,
     # so a cancelled setup still runs, with config.example.json as the base settings.
