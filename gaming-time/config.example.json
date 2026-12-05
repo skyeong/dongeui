@@ -1,0 +1,65 @@
+{
+    "games":  [
+                  {
+                      "name":  "VALORANT",
+                      "processes":  [
+                                        "VALORANT-Win64-Shipping"
+                                    ],
+                      "blockProcesses":  [
+                                             "VALORANT-Win64-Shipping",
+                                             "VALORANT"
+                                         ]
+                  },
+                  {
+                      "name":  "Geometry Dash",
+                      "processes":  [
+                                        "GeometryDash"
+                                    ]
+                  },
+                  {
+                      "name":  "Roblox",
+                      "processes":  [
+                                        "RobloxPlayerBeta"
+                                    ],
+                      "blockProcesses":  [
+                                             "RobloxPlayerBeta",
+                                             "RobloxPlayerLauncher"
+                                         ]
+                  }
+              ],
+    "limits":  {
+                   "baseHours":  2,
+                   "extraMinutesPerUnlock":  60,
+                   "warningMinutesBefore":  20
+               },
+    "pollSeconds":  30,
+    "lock":  {
+                 "enabled":  true,
+                 "childName":  "지우",
+                 "dadEmail":  "dad@gmail.com",
+                 "checkSeconds":  2
+             },
+    "report":  {
+                   "enabled":  true,
+                   "time":  "21:30",
+                   "childEmail":  "",
+                   "ccDad":  true
+               },
+    "overlay":  {
+                    "showAlways":  false,
+                    "opacity":  0.9,
+                    "margin":  16
+                },
+    "smtp":  {
+                 "host":  "smtp.gmail.com",
+                 "port":  587,
+                 "useSsl":  true,
+                 "username":  "you@gmail.com"
+             },
+    "email":  {
+                  "from":  "you@gmail.com",
+                  "to":  [
+                             "you@gmail.com"
+                         ]
+              }
+}
