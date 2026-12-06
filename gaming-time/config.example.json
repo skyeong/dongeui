@@ -30,7 +30,9 @@
     "limits":  {
                    "baseHours":  2,
                    "extraMinutesPerUnlock":  60,
-                   "warningMinutesBefore":  20
+                   "reminderStartMinutesBefore":  30,
+                   "reminderEveryMinutes":  10,
+                   "earlyExtendMinutesBefore":  20
                },
     "pollSeconds":  30,
     "lock":  {
