@@ -5,7 +5,9 @@
   Tracks the combined play time of several games (VALORANT, Geometry Dash, Roblox, ...),
   logging every game separately, and:
    - shows a friendly greeting (different every day) when a game starts,
-   - 20 minutes before the daily limit shows a top-most popup, then a bottom-right overlay,
+   - from 30 minutes before the limit, a reminder toast every 10 minutes (never takes focus)
+     and a bottom-right overlay; a game started with 20 minutes or less left offers to ask
+     dad for more time up front, so the child is not cut off mid-game,
    - at the limit (2h) closes all games and shows a fixed, unclosable lock screen,
    - the child can email dad a reason; the email carries a fresh one-time 6-digit code;
      entering it adds 1 hour (limit 3h -> popup at 2:40, lock at 3:00 with a different message),
@@ -22,12 +24,15 @@
   .\tracker.ps1 -Setup                           # email setup screen (names, addresses, Gmail app password)
   .\tracker.ps1 -SetPassword                     # SMTP app password only (console)
   .\tracker.ps1 -TestEmail | -TestDadEmail | -TestReport
-  .\tracker.ps1 -TestGreeting | -TestOverlay | -TestLock [-LockLevel 2]
+  .\tracker.ps1 -TestGreeting | -TestOverlay | -TestPrompt | -TestLock [-LockLevel 2]
+  .\tracker.ps1 -SendStats [-Date 2026-12-06]     # email a day's statistics to dad (default: yesterday)
 #>
 [CmdletBinding()]
 param(
     [switch]$Status,
     [switch]$Setup,
+    [switch]$SendStats,
+    [string]$Date,
     [switch]$SetPassword,
     [switch]$AddTime,
     [string]$Game,
@@ -37,6 +42,7 @@ param(
     [switch]$TestReport,
     [switch]$TestGreeting,
     [switch]$TestOverlay,
+    [switch]$TestPrompt,
     [switch]$TestLock,
     [int]$LockLevel = 1
 )
@@ -69,8 +75,16 @@ $DefaultGamesJson = @'
 '@
 
 $Msg = @{
-    warnTitle    = '{remaining}분 남았어!'
-    warnMessage  = '오늘 게임을 {playedKo} 했어. 오늘 게임 시간은 {limit}까지야. 슬슬 마무리 준비하자!'
+    # 10-minute reminders (top toast, does not interrupt the game)
+    warnTitle    = '{nameCall}, 오늘 게임 시간 {remaining}분 남았어!'
+    warnMessage  = '지금까지 {playedKo}  ·  {limit}이 되면 게임이 잠겨요'
+    warnHint     = '판이 끝나면 슬슬 마무리하자. 더 하고 싶으면 게임을 다시 켤 때 아빠한테 미리 시간을 받을 수 있어.'
+
+    # Shown when a game starts with little time left (1:40+ / 2:40+): ask dad for more time up front.
+    preTitle     = '{nameCall}, 오늘 게임 시간이 {remaining}분 남았어'
+    preMessage   = "지금까지 {playedKo} 했어. 오늘은 {limit}이 되면 게임이 잠겨.`r`n`r`n" +
+                   '게임하다가 갑자기 끊기면 아쉬우니까, 더 하고 싶으면 지금 이유를 적어서 아빠한테 미리 시간을 받아 둬. 아빠가 보낸 번호를 넣으면 {extra}분이 늘어나.'
+    preAsk       = '더 하고 싶은 이유를 적어 줘. 아빠가 읽고 결정하실 거야.'
 
     lock1Title   = '{nameCall}, 오늘 게임 시간 다 썼어!'
     lock1Message = "오늘 게임을 {playedKo} 했어. 재미있었지?`r`n`r`n" +
@@ -164,6 +178,7 @@ function Expand-Template([string]$text, [double]$seconds, [double]$limitSec) {
           Replace('{limit}', (Format-DurationKo $limitSec)).
           Replace('{threshold}', (Format-DurationKo $limitSec)).
           Replace('{remaining}', "$remaining").
+          Replace('{extra}', "$([int]($script:unlockSec / 60))").
           Replace('{nameCall}', (Get-NameCall $script:childName)).
           Replace('{nameCasual}', (Get-NameCasual $script:childName)).
           Replace('{name}', $script:childName)
@@ -172,7 +187,7 @@ function Expand-Template([string]$text, [double]$seconds, [double]$limitSec) {
 # ---------------------------------------------------------------- daily totals
 
 function New-DayEntry {
-    @{ seconds = 0.0; games = @{}; warnedLimit = 0.0; notifiedLimit = 0.0; extraSeconds = 0.0; unlocks = 0; reportSent = $false }
+    @{ seconds = 0.0; games = @{}; warnedLimit = 0.0; lastReminder = 0.0; notifiedLimit = 0.0; extraSeconds = 0.0; unlocks = 0; reportSent = $false }
 }
 
 function Read-Usage {
@@ -185,6 +200,7 @@ function Read-Usage {
             $e = New-DayEntry
             $e.seconds       = [double]$v.seconds
             $e.warnedLimit   = [double]$v.warnedLimit
+            $e.lastReminder  = [double]$v.lastReminder
             $e.notifiedLimit = [double]$v.notifiedLimit
             $e.extraSeconds  = [double]$v.extraSeconds
             $e.unlocks       = [int]$v.unlocks
@@ -444,7 +460,7 @@ $text
 잠금 해제 번호:  $code
 ----------------------------------------
 허락하실 경우에만 이 번호를 ${kid}에게 알려 주세요.
-번호를 잠금 화면에 입력하면 $([int]($script:unlockSec / 60))분 더 할 수 있어요 (새 한도 $(Format-DurationKo ((Get-Limit) + $script:unlockSec))).
+번호를 게임 시간 화면(잠금 화면이나 연장 화면)에 입력하면 $([int]($script:unlockSec / 60))분 더 할 수 있어요 (새 한도 $(Format-DurationKo ((Get-Limit) + $script:unlockSec))).
 번호는 오늘 한 번만 쓸 수 있고, ${kid}가 새로 요청하면 이전 번호는 무효가 됩니다.
 "@
     Send-Notification $script:cfg $subject $body (Get-DadEmail)
@@ -533,6 +549,76 @@ $topLine
     } else {
         Send-Notification $script:cfg ($subject + ' (아이 메일 미설정: 아빠에게 발송)') $body (Get-DadEmail)
     }
+}
+
+# Play sessions from the 30 s check rows: consecutive TOTAL rows (gap <= 2 polls) form one session.
+function Get-PlaySessions([string]$date) {
+    $path = Get-ChecksPath $date
+    if (-not (Test-Path $path)) { return @() }
+    $rows = @(Import-Csv $path -Encoding UTF8 | Where-Object { [double]$_.credited_seconds -gt 0 -and $_.source -eq 'poll' })
+    $sessions = New-Object System.Collections.Generic.List[object]
+    $cur = $null
+    foreach ($r in $rows) {
+        $t = [datetime]$r.timestamp
+        if ($r.game -eq 'TOTAL') {
+            if ($cur -and ($t - $cur.end).TotalSeconds -le 2 * $script:interval + 5) {
+                $cur.end = $t; $cur.seconds += [double]$r.credited_seconds
+            } else {
+                $cur = @{ start = $t.AddSeconds(- [double]$r.credited_seconds); end = $t; seconds = [double]$r.credited_seconds; games = @{} }
+                $sessions.Add($cur)
+            }
+        } elseif ($cur) { $cur.games[$r.game] = $true }
+    }
+    , $sessions.ToArray()
+}
+
+# Statistics for one day, written for the parent (play sessions, extensions, the child's reasons).
+function Send-DadStats([string]$date) {
+    $usage = Sync-DailyFromChecks $date
+    if (-not $usage.ContainsKey($date)) { throw "No record for $date." }
+    $e = $usage[$date]
+    $day = [datetime]::ParseExact($date, 'yyyy-MM-dd', $null)
+    $kid = Get-NameCasual $script:childName
+    $dow = '일월화수목금토'[[int]$day.DayOfWeek]
+    $dayKo = '{0}월 {1}일({2})' -f $day.Month, $day.Day, $dow
+    $limit = $script:baseSec + $e.extraSeconds
+
+    $sessionLines = foreach ($s in (Get-PlaySessions $date)) {
+        '  {0:HH:mm} ~ {1:HH:mm}  {2,-8} {3}' -f $s.start, $s.end, (Format-DurationKo $s.seconds), (($s.games.Keys | Sort-Object) -join ', ')
+    }
+    if (-not $sessionLines) { $sessionLines = @('  (기록 없음)') }
+
+    $reasonLines = @()
+    if (Test-Path $ReasonsPath) {
+        $reasonLines = @(Import-Csv $ReasonsPath -Encoding UTF8 | Where-Object { $_.timestamp -like "$date*" } |
+            ForEach-Object { '  {0:HH:mm} (그때까지 {1})  "{2}"' -f ([datetime]$_.timestamp), $_.played, $_.reason })
+    }
+    if (-not $reasonLines) { $reasonLines = @('  (없음)') }
+
+    $overlap = ($e.games.Values | Measure-Object -Sum).Sum - $e.seconds
+    $overlapNote = if ($overlap -ge 300) { "`r`n  * 게임 두 개가 동시에 켜져 있던 시간 $(Format-DurationKo $overlap)은 합계에 한 번만 셌어요." } else { '' }
+
+    $subject = '[게임 시간 통계] {0} {1} - 합계 {2}' -f $kid, $dayKo, (Format-DurationKo $e.seconds)
+    $body = @"
+$dayKo ${kid}의 게임 시간 통계입니다.
+
+[요약]
+  합계: $(Format-DurationKo $e.seconds)   (기본 한도 $(Format-DurationKo $script:baseSec), 연장 $($e.unlocks)회 → 최종 한도 $(Format-DurationKo $limit))
+  이번 주 합계(월요일부터): $(Format-DurationKo (Get-WeekTotal $usage $day))
+
+[게임별]
+$(Get-BreakdownText $e.games)$overlapNote
+
+[플레이 구간]
+$($sessionLines -join "`r`n")
+
+[연장 요청 (${kid}가 보낸 이유)]
+$($reasonLines -join "`r`n")
+
+- 게임 시간 도우미
+"@
+    Send-Notification $script:cfg $subject $body (Get-DadEmail)
+    Write-Log "Parent stats sent for $date."
 }
 
 function Invoke-ReportCheck {
@@ -790,16 +876,10 @@ function Update-Overlay {
     if ($script:popup -and -not $script:popup.IsDisposed) { [GtNative]::KeepOnTop($script:popup.Handle) }
 }
 
-# ---- greeting toast (top-center, click-through, fades out)
+# ---- toasts (top-center, click-through, never take focus, fade out)
+# Used for the start greeting and the 10-minute reminders, so a running game is never interrupted.
 
-function Show-Greeting([string]$gameName) {
-    $list = @(Get-Setting $script:cfg 'messages.greetings' $Msg.greetings)
-    $line1 = Expand-Template $list[(Get-Date).DayOfYear % $list.Count] (Get-LiveSeconds) (Get-Limit)
-    $played = Get-LiveSeconds
-    $left = [math]::Max(0, [math]::Ceiling(((Get-Limit) - $played) / 60))
-    $line2 = '오늘 게임한 시간 {0}   ·   남은 시간 {1}' -f (Format-DurationKo $played), (Format-DurationKo ($left * 60))
-    $line3 = '{0} 시작!  (오늘 한도 {1})' -f $gameName, (Format-DurationKo (Get-Limit))
-
+function Show-Toast([string]$line1, [string]$line2, [string]$line3, [Drawing.Color]$color2, [Drawing.Color]$bar, [int]$seconds = 8) {
     if ($script:toast -and -not $script:toast.IsDisposed) { $script:toast.Close() }
     $f = New-Object GtOverlayForm
     $f.FormBorderStyle = 'None'; $f.ShowInTaskbar = $false; $f.TopMost = $true; $f.StartPosition = 'Manual'
@@ -807,20 +887,20 @@ function Show-Greeting([string]$gameName) {
     $font1 = New-Font 'Malgun Gothic' 14 'Bold'
     $font2 = New-Font 'Malgun Gothic' 12 'Bold'
     $font3 = New-Font 'Malgun Gothic' 10
-    $w = [math]::Max((S 420), [math]::Max(
+    $w = [math]::Max((S 420), [math]::Max([math]::Max(
         [Windows.Forms.TextRenderer]::MeasureText($line1, $font1).Width,
-        [Windows.Forms.TextRenderer]::MeasureText($line2, $font2).Width) + (S 64))
+        [Windows.Forms.TextRenderer]::MeasureText($line2, $font2).Width),
+        [Windows.Forms.TextRenderer]::MeasureText($line3, $font3).Width) + (S 64))
     $f.ClientSize = New-Object Drawing.Size($w, (S 126))
     [GtNative]::RoundCorners($f, (S 22))
-    $f.Tag = @{ l1 = $line1; l2 = $line2; l3 = $line3; f1 = $font1; f2 = $font2; f3 = $font3
-                c2 = $(if ($played -ge (Get-WarnAt)) { $C_Warn } else { $C_Ok }) }
+    $f.Tag = @{ l1 = $line1; l2 = $line2; l3 = $line3; f1 = $font1; f2 = $font2; f3 = $font3; c2 = $color2; bar = $bar }
     $f.Add_Paint({
         param($sender, $e)
         $g = $e.Graphics
         $g.SmoothingMode = 'AntiAlias'; $g.TextRenderingHint = 'AntiAliasGridFit'
         $t = $sender.Tag
         $rect = New-Object Drawing.Rectangle(0, 0, (S 6), $sender.ClientSize.Height)
-        $grad = New-Object Drawing.Drawing2D.LinearGradientBrush($rect, $C_Ok, $C_Blue, [single]90)
+        $grad = New-Object Drawing.Drawing2D.LinearGradientBrush($rect, $t.bar, $C_Blue, [single]90)
         $g.FillRectangle($grad, $rect); $grad.Dispose()
         Draw-Text $g $t.l1 $t.f1 $C_Text (S 28) (S 18)
         Draw-Text $g $t.l2 $t.f2 $t.c2 (S 30) (S 54)
@@ -835,99 +915,188 @@ function Show-Greeting([string]$gameName) {
 
     $timer = New-Object Windows.Forms.Timer
     $timer.Interval = 50
-    $timer.Tag = @{ form = $f; ticks = 0 }
+    $timer.Tag = @{ form = $f; ticks = 0; visibleTicks = $seconds * 20 }
     $timer.Add_Tick({
         $s = $this.Tag; $s.ticks++
         $tf = $s.form
         if ($tf.IsDisposed) { $this.Stop(); $this.Dispose(); return }
         [GtNative]::KeepOnTop($tf.Handle)
-        if ($s.ticks -gt 160) {                     # ~8 s visible, then fade out
+        if ($s.ticks -gt $s.visibleTicks) {          # visible for $seconds, then fade out
             $tf.Opacity = [math]::Max([double]0, [double]($tf.Opacity - 0.06))
             if ($tf.Opacity -le 0.01) { $tf.Close(); $this.Stop(); $this.Dispose() }
         }
     })
     $timer.Start()
+}
+
+function Show-Greeting([string]$gameName) {
+    $list = @(Get-Setting $script:cfg 'messages.greetings' $Msg.greetings)
+    $played = Get-LiveSeconds
+    $line1 = Expand-Template $list[(Get-Date).DayOfYear % $list.Count] $played (Get-Limit)
+    $left = [math]::Max(0, [math]::Ceiling(((Get-Limit) - $played) / 60))
+    $line2 = '오늘 게임한 시간 {0}   ·   남은 시간 {1}' -f (Format-DurationKo $played), (Format-DurationKo ($left * 60))
+    $line3 = '{0} 시작!  (오늘 한도 {1})' -f $gameName, (Format-DurationKo (Get-Limit))
+    $c2 = if ($played -ge (Get-WarnAt)) { $C_Warn } else { $C_Ok }
+    Show-Toast $line1 $line2 $line3 $c2 $C_Ok 8
     Write-Log "Greeting shown ($gameName)."
 }
 
-# ---- warning popup (center, top-most)
-
-function Show-WarningPopup([double]$seconds) {
-    if ($script:popup -and -not $script:popup.IsDisposed) { $script:popup.Close() }
+# Every 10 minutes from 30 minutes before the limit (1:30, 1:40, 1:50 / 2:30, 2:40, 2:50).
+function Show-Reminder([double]$seconds) {
     $limit = Get-Limit
-    $W = S 460; $H = S 270
+    $line1 = Expand-Template (Get-Text 'warnTitle') $seconds $limit
+    $line2 = Expand-Template (Get-Text 'warnMessage') $seconds $limit
+    $line3 = Expand-Template (Get-Text 'warnHint') $seconds $limit
+    $c2 = if ($limit - $seconds -le 10 * 60) { $C_Accent } else { $C_Warn }
+    Show-Toast $line1 $line2 $line3 $c2 $C_Warn 12
+    Write-Log "Reminder at $(Format-Duration $seconds) (limit $(Format-Duration $limit))."
+}
+
+# ---- "ask dad for more time" controls, shared by the lock screen and the early-extension prompt.
+# Adds: reason box + "send to dad" button, then code box + button. $OnGranted runs (with the form)
+# after a correct code has been accepted and the time granted. Returns @{ y; dividerY }.
+
+function Add-ExtendControls($f, [int]$X, [int]$y, [int]$CW, [int]$W, [string]$codeLabel, [string]$codeButton, [scriptblock]$OnGranted) {
+    $extraMin = [int]($script:unlockSec / 60)
+
+    # --- reason -> email to dad (with a fresh 6-digit code)
+    $reasonPanel = New-DarkTextBox $X $y $CW (S 92) $true
+    $f.Controls.Add($reasonPanel)
+    $y += (S 92) + (S 12)
+    $reasonStatus = New-Label '' (New-Font 'Malgun Gothic' 10) $C_Muted $X $y ($CW - (S 200)) (S 42)
+    if (Test-UnlockCodeIssued) { $reasonStatus.Text = '오늘 아빠한테 이미 보낸 번호가 있으면 아래에 넣어도 돼.' }
+    $f.Controls.Add($reasonStatus)
+    $sendBtn = New-FlatButton '아빠한테 메일 보내기' ([Drawing.Color]::FromArgb(70, 110, 230)) ([Drawing.Color]::FromArgb(95, 135, 245)) ($W - $X - (S 190)) $y (S 190) (S 42)
+    $sendBtn.Tag = @{ box = $reasonPanel.Tag; status = $reasonStatus }
+    $sendBtn.Add_Click({
+        $t = $this.Tag
+        $text = $t.box.Text.Trim()
+        if ($text.Length -lt 5) { $t.status.ForeColor = $C_Warn; $t.status.Text = '이유를 조금만 더 자세히 적어 줘.'; return }
+        $this.Enabled = $false
+        $t.status.ForeColor = $C_Muted; $t.status.Text = '보내는 중...'
+        [Windows.Forms.Application]::DoEvents()
+        $mailed = Submit-Reason $text
+        $t.status.ForeColor = if ($mailed) { $C_Ok } else { $C_Warn }
+        $t.status.Text = if ($mailed) { '아빠한테 보냈어! 아빠가 번호를 알려 주면 아래에 넣어 줘.' } else { '메일을 못 보냈어. 아빠한테 직접 말씀드려 줘.' }
+        $t.box.ReadOnly = $true
+    })
+    $f.Controls.Add($sendBtn)
+    $y += (S 42) + (S 18)
+    $dividerY = $y
+    $y += S 18
+
+    # --- enter the code
+    $f.Controls.Add((New-Label $codeLabel (New-Font 'Malgun Gothic' 10.5 'Bold') $C_Muted $X ($y + (S 8)) (S 120) (S 26)))
+    $codePanel = New-DarkTextBox ($X + (S 120)) $y (S 200) (S 40) $false
+    $codePanel.Tag.MaxLength = 6
+    $codePanel.Tag.Font = New-Font 'Consolas' 14 'Bold'
+    $f.Controls.Add($codePanel)
+    $codeStatus = New-Label ('아빠한테 받은 6자리 번호를 넣으면 {0}분 더 할 수 있어.' -f $extraMin) (New-Font 'Malgun Gothic' 9.5) ([Drawing.Color]::FromArgb(110, 110, 125)) ($X + (S 452)) $y ($CW - (S 452)) (S 44)
+    $f.Controls.Add($codeStatus)
+    $unlockBtn = New-FlatButton $codeButton ([Drawing.Color]::FromArgb(60, 60, 76)) ([Drawing.Color]::FromArgb(80, 80, 98)) ($X + (S 330)) ($y - 1) (S 110) (S 42)
+    $unlockBtn.Tag = @{ box = $codePanel.Tag; status = $codeStatus; form = $f; fails = 0; granted = $OnGranted }
+    $unlockBtn.Add_Click({
+        $t = $this.Tag
+        if (Test-UnlockCode $t.box.Text.Trim()) {
+            Grant-Unlock
+            & $t.granted $t.form
+            return
+        }
+        $t.box.Text = ''
+        $t.fails += 1
+        $t.status.ForeColor = $C_Accent
+        if ($t.fails -ge 5) {
+            $this.Enabled = $false
+            $t.status.Text = '번호가 여러 번 틀렸어. 1분 뒤에 다시 해 줘.'
+            $tm = New-Object Windows.Forms.Timer; $tm.Interval = 60000; $tm.Tag = $this
+            $tm.Add_Tick({ $this.Tag.Enabled = $true; $this.Tag.Tag.fails = 0; $this.Stop(); $this.Dispose() })
+            $tm.Start()
+        } else {
+            $t.status.Text = if (Test-UnlockCodeIssued) { '번호가 맞지 않아. 다시 확인해 줘.' } else { '먼저 아빠한테 메일을 보내 줘.' }
+        }
+    })
+    $codePanel.Tag.Tag = $unlockBtn
+    $codePanel.Tag.Add_KeyDown({ param($s, $e) if ($e.KeyCode -eq 'Enter') { $e.SuppressKeyPress = $true; $s.Tag.PerformClick() } })
+    $f.Controls.Add($unlockBtn)
+    $y += (S 44) + (S 20)
+    @{ y = $y; dividerY = $dividerY }
+}
+
+# ---- early-extension prompt: a game starts with little time left (1:40+, or 2:40+ after an extension).
+# Unlike the lock screen it can be closed, and the game keeps running.
+
+function Show-ExtendPrompt([string]$gameName) {
+    if ($script:popup -and -not $script:popup.IsDisposed) { $script:popup.Activate(); return }
+    $W = S 720; $X = S 32; $CW = $W - 2 * $X
+    $played = Get-LiveSeconds
+    $limit = Get-Limit
+    $title   = Expand-Template (Get-Text 'preTitle') $played $limit
+    $message = Expand-Template (Get-Text 'preMessage') $played $limit
+    $ask     = Expand-Template (Get-Text 'preAsk') $played $limit
 
     $f = New-Object GtPopupForm
-    $f.Text            = 'Gaming Time'
-    $f.FormBorderStyle = 'None'
-    $f.StartPosition   = 'CenterScreen'
-    $f.ClientSize      = New-Object Drawing.Size($W, $H)
-    $f.BackColor       = $C_Bg
-    $f.TopMost         = $true
-    $f.ShowInTaskbar   = $true
-    $f.KeyPreview      = $true
-    $f.Opacity         = 0
-    $f.Tag = @{
-        title = Expand-Template (Get-Text 'warnTitle') $seconds $limit
-        sub   = Expand-Template (Get-Text 'warnMessage') $seconds $limit
-        ratio = [math]::Min([double]1.0, [double]($seconds / $limit))
-        left  = Format-Clock $seconds
-        right = Format-Clock $limit
-    }
-    [GtNative]::RoundCorners($f, (S 24))
+    $f.Text = 'Gaming Time'; $f.FormBorderStyle = 'None'; $f.StartPosition = 'Manual'
+    $f.BackColor = $C_Bg; $f.TopMost = $true; $f.ShowInTaskbar = $true; $f.KeyPreview = $true
 
+    $fontTitle = New-Font 'Malgun Gothic' 20 'Bold'
+    $fontMsg   = New-Font 'Malgun Gothic' 11.5
+    $fontAsk   = New-Font 'Malgun Gothic' 10 'Bold'
+    $y = S 64
+    $f.Controls.Add((New-Label $title $fontTitle $C_Text ($X - (S 3)) $y $CW (S 46)))
+    $y += S 52
+    $h = (Measure-TextHeight $message $fontMsg $CW) + (S 6)
+    $f.Controls.Add((New-Label $message $fontMsg ([Drawing.Color]::FromArgb(210, 210, 222)) $X $y $CW $h))
+    $y += $h + (S 16)
+    $h = (Measure-TextHeight $ask $fontAsk $CW) + (S 4)
+    $f.Controls.Add((New-Label $ask $fontAsk $C_Warn $X $y $CW $h))
+    $y += $h + (S 8)
+
+    $r = Add-ExtendControls $f $X $y $CW $W '연장 번호' '시간 받기' {
+        param($form)
+        Write-Log "Early extension granted at game start (limit now $(Format-Duration (Get-Limit)))."
+        $form.Close()
+        Show-Toast ('{0}분 받았어! 오늘은 {1}까지 할 수 있어.' -f [int]($script:unlockSec / 60), (Format-DurationKo (Get-Limit))) `
+            ('지금까지 {0}   ·   남은 시간 {1}' -f (Format-DurationKo (Get-LiveSeconds)), (Format-DurationKo ((Get-Limit) - (Get-LiveSeconds)))) `
+            '아빠한테 고맙다고 말씀드리자! 시간 약속도 꼭 지키기^^' $C_Ok $C_Ok 8
+    }
+    $y = $r.y
+
+    $okBtn = New-FlatButton '괜찮아, 남은 시간만 할게' ([Drawing.Color]::FromArgb(40, 160, 120)) ([Drawing.Color]::FromArgb(55, 185, 140)) $X $y $CW (S 48)
+    $okBtn.Font = New-Font 'Malgun Gothic' 12.5 'Bold'
+    $okBtn.Add_Click({ Write-Log 'Child declined the early extension.'; $this.FindForm().Close() })
+    $f.Controls.Add($okBtn)
+    $y += (S 48) + (S 28)
+
+    $f.ClientSize = New-Object Drawing.Size($W, $y)
+    [GtNative]::RoundCorners($f, (S 28))
+    $f.Tag = @{ dividerY = $r.dividerY; game = $gameName }
     $f.Add_Paint({
         param($sender, $e)
         $g = $e.Graphics
-        $g.SmoothingMode = 'AntiAlias'
-        $g.TextRenderingHint = 'AntiAliasGridFit'
-        $d = $sender.Tag
+        $g.SmoothingMode = 'AntiAlias'; $g.TextRenderingHint = 'AntiAliasGridFit'
         $w = $sender.ClientSize.Width
         $rect = New-Object Drawing.Rectangle(0, 0, $w, (S 6))
-        $grad = New-Object Drawing.Drawing2D.LinearGradientBrush($rect, $C_Accent, $C_Accent2, [single]0)
+        $grad = New-Object Drawing.Drawing2D.LinearGradientBrush($rect, $C_Warn, $C_Blue, [single]0)
         $g.FillRectangle($grad, $rect); $grad.Dispose()
-        $badge = New-Object Drawing.SolidBrush([Drawing.Color]::FromArgb(40, 255, 70, 85))
-        $g.FillEllipse($badge, (S 32), (S 30), (S 30), (S 30)); $badge.Dispose()
-        $dot = New-Object Drawing.SolidBrush($C_Accent)
-        $g.FillEllipse($dot, (S 41), (S 39), (S 12), (S 12)); $dot.Dispose()
-        Draw-Text $g 'GAMING TIME' (New-Font 'Segoe UI' 9 'Bold') $C_Muted (S 72) (S 35)
-        Draw-Text $g $d.title (New-Font 'Malgun Gothic' 24 'Bold') $C_Text (S 28) (S 66)
-        $subRect = New-Object Drawing.RectangleF((S 32), (S 116), ($w - (S 64)), (S 44))
-        $b = New-Object Drawing.SolidBrush($C_Muted)
-        $g.DrawString($d.sub, (New-Font 'Malgun Gothic' 10.5), $b, $subRect); $b.Dispose()
-        $bx = S 32; $by = S 166; $bw = $w - (S 64); $bh = S 10
-        $track = New-Object Drawing.SolidBrush($C_Track)
-        $g.FillPath($track, [GtNative]::RoundRect($bx, $by, $bw, $bh, $bh / 2)); $track.Dispose()
-        $fw = [math]::Max([double]$bh, [double]($bw * $d.ratio))
-        $fillRect = New-Object Drawing.Rectangle($bx, $by, [int]$bw, $bh)
-        $fill = New-Object Drawing.Drawing2D.LinearGradientBrush($fillRect, $C_Warn, $C_Accent, [single]0)
-        $g.FillPath($fill, [GtNative]::RoundRect($bx, $by, $fw, $bh, $bh / 2)); $fill.Dispose()
-        $small = New-Font 'Segoe UI' 8.5
-        Draw-Text $g $d.left $small $C_Muted $bx ($by + (S 14))
-        $rw = $g.MeasureString($d.right, $small).Width
-        Draw-Text $g $d.right $small $C_Muted ($bx + $bw - $rw) ($by + (S 14))
-        Draw-Text $g 'Enter / Esc 로 닫기' (New-Font 'Malgun Gothic' 8.5) ([Drawing.Color]::FromArgb(95, 95, 110)) (S 32) ($sender.ClientSize.Height - (S 44))
+        $badge = New-Object Drawing.SolidBrush([Drawing.Color]::FromArgb(40, $C_Warn.R, $C_Warn.G, $C_Warn.B))
+        $g.FillEllipse($badge, (S 32), (S 26), (S 30), (S 30)); $badge.Dispose()
+        $dot = New-Object Drawing.SolidBrush($C_Warn)
+        $g.FillEllipse($dot, (S 41), (S 35), (S 12), (S 12)); $dot.Dispose()
+        Draw-Text $g ('GAMING TIME  ·  {0} 시작' -f $sender.Tag.game) (New-Font 'Malgun Gothic' 9 'Bold') $C_Muted (S 72) (S 31)
+        $pen = New-Object Drawing.Pen([Drawing.Color]::FromArgb(48, 48, 60), 1)
+        $g.DrawLine($pen, (S 32), $sender.Tag.dividerY, $w - (S 32), $sender.Tag.dividerY); $pen.Dispose()
     })
-
-    $btn = New-FlatButton '확인' $C_Accent ([Drawing.Color]::FromArgb(255, 100, 112)) ($W - (S 32) - (S 116)) ($H - (S 28) - (S 42)) (S 116) (S 42)
-    $btn.Add_Click({ $this.FindForm().Close() })
-    $f.Controls.Add($btn)
-    $f.AcceptButton = $btn
-
     $f.Add_MouseDown({ param($s, $e) if ($e.Button -eq 'Left') { [GtNative]::BeginDrag($s) } })
     $f.Add_KeyDown({ param($s, $e) if ($e.KeyCode -eq 'Escape') { $s.Close() } })
     $f.Add_FormClosed({ param($s, $e) if ($script:popup -eq $s) { $script:popup = $null } })
 
-    $fade = New-Object Windows.Forms.Timer
-    $fade.Interval = 15
-    $fade.Tag = $f
-    $fade.Add_Tick({ $p = $this.Tag; if ($p.IsDisposed -or $p.Opacity -ge 1) { $this.Stop(); $this.Dispose() } else { $p.Opacity = [math]::Min([double]1.0, [double]($p.Opacity + 0.08)) } })
-
+    $wa = [Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+    $f.Location = New-Object Drawing.Point(($wa.Left + [int](($wa.Width - $W) / 2)), ($wa.Top + [int](($wa.Height - $y) / 2)))
     $script:popup = $f
     $f.Show()
     $f.Activate()
     [GtNative]::KeepOnTop($f.Handle)
-    $fade.Start()
+    Write-Log "Early-extension prompt shown ($gameName, today $(Format-Duration $played), limit $(Format-Duration $limit))."
 }
 
 # ---- lock screen (fixed in the center, cannot be moved or closed)
@@ -940,7 +1109,6 @@ function Show-LockScreen {
     $title   = Expand-Template (Get-Text "lock${level}Title") $played $limit
     $message = Expand-Template (Get-Text "lock${level}Message") $played $limit
     $ask     = Expand-Template (Get-Text "lock${level}Ask") $played $limit
-    $extraMin = [int]($script:unlockSec / 60)
 
     $f = New-Object GtPopupForm
     $f.Text            = 'Gaming Time'
@@ -967,66 +1135,13 @@ function Show-LockScreen {
     $f.Controls.Add((New-Label $ask $fontAsk $C_Warn $X $y $CW $h))
     $y += $h + (S 8)
 
-    # --- reason -> email to dad (with a fresh 6-digit code)
-    $reasonPanel = New-DarkTextBox $X $y $CW (S 92) $true
-    $f.Controls.Add($reasonPanel)
-    $y += (S 92) + (S 12)
-    $reasonStatus = New-Label '' (New-Font 'Malgun Gothic' 10) $C_Muted $X $y ($CW - (S 200)) (S 42)
-    $f.Controls.Add($reasonStatus)
-    $sendBtn = New-FlatButton '아빠한테 메일 보내기' ([Drawing.Color]::FromArgb(70, 110, 230)) ([Drawing.Color]::FromArgb(95, 135, 245)) ($W - $X - (S 190)) $y (S 190) (S 42)
-    $sendBtn.Tag = @{ box = $reasonPanel.Tag; status = $reasonStatus }
-    $sendBtn.Add_Click({
-        $t = $this.Tag
-        $text = $t.box.Text.Trim()
-        if ($text.Length -lt 5) { $t.status.ForeColor = $C_Warn; $t.status.Text = '이유를 조금만 더 자세히 적어 줘.'; return }
-        $this.Enabled = $false
-        $t.status.ForeColor = $C_Muted; $t.status.Text = '보내는 중...'
-        [Windows.Forms.Application]::DoEvents()
-        $mailed = Submit-Reason $text
-        $t.status.ForeColor = if ($mailed) { $C_Ok } else { $C_Warn }
-        $t.status.Text = if ($mailed) { '아빠한테 보냈어! 아빠가 번호를 알려 주면 아래에 넣어 줘.' } else { '메일을 못 보냈어. 아빠한테 직접 말씀드려 줘.' }
-        $t.box.ReadOnly = $true
-    })
-    $f.Controls.Add($sendBtn)
-    $y += (S 42) + (S 18)
-    $dividerY = $y
-    $y += S 18
-
-    # --- unlock with the code
-    $f.Controls.Add((New-Label '잠금 해제 번호' (New-Font 'Malgun Gothic' 10.5 'Bold') $C_Muted $X ($y + (S 8)) (S 120) (S 26)))
-    $codePanel = New-DarkTextBox ($X + (S 120)) $y (S 200) (S 40) $false
-    $codePanel.Tag.MaxLength = 6
-    $codePanel.Tag.Font = New-Font 'Consolas' 14 'Bold'
-    $f.Controls.Add($codePanel)
-    $codeStatus = New-Label ('아빠한테 받은 6자리 번호를 넣으면 {0}분 더 할 수 있어.' -f $extraMin) (New-Font 'Malgun Gothic' 9.5) ([Drawing.Color]::FromArgb(110, 110, 125)) ($X + (S 452)) $y ($CW - (S 452)) (S 44)
-    $f.Controls.Add($codeStatus)
-    $unlockBtn = New-FlatButton '잠금 해제' ([Drawing.Color]::FromArgb(60, 60, 76)) ([Drawing.Color]::FromArgb(80, 80, 98)) ($X + (S 330)) ($y - 1) (S 110) (S 42)
-    $unlockBtn.Tag = @{ box = $codePanel.Tag; status = $codeStatus; form = $f; fails = 0 }
-    $unlockBtn.Add_Click({
-        $t = $this.Tag
-        if (Test-UnlockCode $t.box.Text.Trim()) {
-            Grant-Unlock
-            $script:lockAllowClose = $true
-            $t.form.Close()
-            return
-        }
-        $t.box.Text = ''
-        $t.fails += 1
-        $t.status.ForeColor = $C_Accent
-        if ($t.fails -ge 5) {
-            $this.Enabled = $false
-            $t.status.Text = '번호가 여러 번 틀렸어. 1분 뒤에 다시 해 줘.'
-            $tm = New-Object Windows.Forms.Timer; $tm.Interval = 60000; $tm.Tag = $this
-            $tm.Add_Tick({ $this.Tag.Enabled = $true; $this.Tag.Tag.fails = 0; $this.Stop(); $this.Dispose() })
-            $tm.Start()
-        } else {
-            $t.status.Text = if (Test-UnlockCodeIssued) { '번호가 맞지 않아. 다시 확인해 줘.' } else { '먼저 아빠한테 메일을 보내 줘.' }
-        }
-    })
-    $codePanel.Tag.Add_KeyDown({ param($s, $e) if ($e.KeyCode -eq 'Enter') { $e.SuppressKeyPress = $true; $script:lockForm.Tag.unlock.PerformClick() } })
-    $f.Controls.Add($unlockBtn)
-    $y += (S 44) + (S 20)
-
+    $r = Add-ExtendControls $f $X $y $CW $W '잠금 해제 번호' '잠금 해제' {
+        param($form)
+        $script:lockAllowClose = $true
+        $form.Close()
+    }
+    $y = $r.y
+    $dividerY = $r.dividerY
     # --- primary action
     $okBtn = New-FlatButton '알겠어, 오늘은 그만할게!' ([Drawing.Color]::FromArgb(40, 160, 120)) ([Drawing.Color]::FromArgb(55, 185, 140)) $X $y $CW (S 48)
     $okBtn.Font = New-Font 'Malgun Gothic' 12.5 'Bold'
@@ -1036,7 +1151,7 @@ function Show-LockScreen {
 
     $f.ClientSize = New-Object Drawing.Size($W, $y)
     [GtNative]::RoundCorners($f, (S 28))
-    $f.Tag = @{ unlock = $unlockBtn; dividerY = $dividerY; level = $level }
+    $f.Tag = @{ dividerY = $dividerY; level = $level }
 
     $f.Add_Paint({
         param($sender, $e)
@@ -1292,6 +1407,7 @@ function Invoke-Poll {
     $today = $now.ToString('yyyy-MM-dd')
     $usage = Sync-DailyFromChecks $today
     $e = $usage[$today]
+    if ($today -ne $script:todayKey) { $script:promptedAt = -1 }   # new day
     $script:todayKey     = $today
     $script:todaySeconds = $e.seconds
     $script:extraSeconds = $e.extraSeconds
@@ -1299,10 +1415,15 @@ function Invoke-Poll {
 
     $limit = Get-Limit
     $dirty = $false
-    if ($games.Count -gt 0 -and $e.seconds -ge (Get-WarnAt) -and $e.seconds -lt $limit -and $e.warnedLimit -lt $limit) {
-        $e.warnedLimit = $limit; $dirty = $true
-        Show-WarningPopup $e.seconds
-        Write-Log "Warning popup at $(Format-Duration $e.seconds) (limit $(Format-Duration $limit))."
+    # Reminder toasts every 10 min from 30 min before the limit (1:30, 1:40, 1:50 / 2:30, 2:40, 2:50).
+    if ($e.seconds -ge (Get-WarnAt) -and $e.seconds -lt $limit) {
+        $slot = (Get-WarnAt) + [math]::Floor(($e.seconds - (Get-WarnAt)) / $script:remindEverySec) * $script:remindEverySec
+        if ($slot -gt $e.lastReminder) {
+            $e.lastReminder = $slot; $dirty = $true
+            # Skip it while the early-extension prompt (shown at game start) is up or just covered this slot.
+            $prompted = ($script:popup -and -not $script:popup.IsDisposed) -or $script:promptedAt -ge $slot
+            if ($games.Count -gt 0 -and -not $prompted) { Show-Reminder $e.seconds }
+        }
     }
     if ($e.seconds -ge $limit -and $e.notifiedLimit -lt $limit -and -not ($script:noticeRetryAt -and $now -lt $script:noticeRetryAt)) {
         try {
@@ -1332,10 +1453,17 @@ function Invoke-FastCheck {
     Set-RunningGames $games
     foreach ($g in $new) {
         $last = $script:lastGreet[$g]
-        # Every launch gets the toast; the 1-minute gap only absorbs a process flickering/restarting.
+        # Every launch is greeted; the 1-minute gap only absorbs a process flickering/restarting.
         if (-not $last -or ((Get-Date) - $last).TotalMinutes -ge 1) {
             $script:lastGreet[$g] = Get-Date
-            Show-Greeting $g
+            $live = Get-LiveSeconds
+            # Little time left (1:40+ / 2:40+): offer to get more time now instead of being cut off mid-game.
+            if ($script:lockEnabled -and $live -ge (Get-Limit) - $script:preExtendSec) {
+                $script:promptedAt = $live
+                Show-ExtendPrompt $g
+            } else {
+                Show-Greeting $g
+            }
         }
     }
 }
@@ -1347,7 +1475,10 @@ function Initialize-State($cfg) {
     $script:interval       = [int](Get-Setting $cfg 'pollSeconds' 30)
     $script:baseSec        = 3600 * [double](Get-Setting $cfg 'limits.baseHours' 2)
     $script:unlockSec      = 60 * [double](Get-Setting $cfg 'limits.extraMinutesPerUnlock' 60)
-    $script:warnBeforeSec  = 60 * [double](Get-Setting $cfg 'limits.warningMinutesBefore' 20)
+    $script:warnBeforeSec  = 60 * [double](Get-Setting $cfg 'limits.reminderStartMinutesBefore' 30)
+    $script:remindEverySec = 60 * [double](Get-Setting $cfg 'limits.reminderEveryMinutes' 10)
+    $script:preExtendSec   = 60 * [double](Get-Setting $cfg 'limits.earlyExtendMinutesBefore' 20)
+    $script:promptedAt     = -1
     $script:lockEnabled    = [bool](Get-Setting $cfg 'lock.enabled' $true)
     $script:showAlways     = [bool](Get-Setting $cfg 'overlay.showAlways' $false)
     $script:reportEnabled  = [bool](Get-Setting $cfg 'report.enabled' $true)
@@ -1407,6 +1538,14 @@ if ($AddTime) {
     return
 }
 
+if ($SendStats) {
+    Initialize-State (Read-Config)
+    $d = if ($Date) { $Date } else { (Get-Date).AddDays(-1).ToString('yyyy-MM-dd') }
+    Send-DadStats $d
+    Write-Host "Stats for $d sent to: $((Get-DadEmail) -join ', ')"
+    return
+}
+
 if ($TestEmail) {
     $cfg = Read-Config
     Send-Notification $cfg '[gaming-time] test email' "This is a test from gaming-time tracker on $env:COMPUTERNAME."
@@ -1448,13 +1587,26 @@ if ($TestOverlay) {
     $script:overlay = New-Overlay
     $script:running = $true
     $script:runningGames = @($script:games[0].name)
-    $script:todaySeconds = (Get-WarnAt) + 5
-    Show-WarningPopup $script:todaySeconds
+    $script:todaySeconds = (Get-Limit) - 20 * 60 + 5        # 1:40 reminder
+    Show-Reminder $script:todaySeconds
     $ui = New-Object Windows.Forms.Timer; $ui.Interval = 1000
     $ui.Add_Tick({ Update-Overlay }); $ui.Start()
     Update-Overlay
     $stop = New-Object Windows.Forms.Timer; $stop.Interval = 20000
     $stop.Add_Tick({ [Windows.Forms.Application]::Exit() }); $stop.Start()
+    [Windows.Forms.Application]::Run()
+    return
+}
+
+if ($TestPrompt) {
+    Initialize-State (Read-Config)
+    Initialize-Gui
+    $script:unlocks = 0; $script:extraSeconds = 0
+    $script:todaySeconds = (Get-Limit) - $script:preExtendSec + 120      # 1:42 at game start
+    # Preview: the email to dad is sent for real, but a correct code grants nothing.
+    function Grant-Unlock { Write-Log 'TestPrompt: code accepted (preview, nothing granted).' }
+    Show-ExtendPrompt $(if ($Game) { $Game } else { $script:games[0].name })
+    $script:popup.Add_FormClosed({ $t = New-Object Windows.Forms.Timer; $t.Interval = 9000; $t.Add_Tick({ [Windows.Forms.Application]::Exit() }); $t.Start() })
     [Windows.Forms.Application]::Run()
     return
 }
@@ -1501,8 +1653,8 @@ try {
     Initialize-State (Read-Config)
     $script:overlay = New-Overlay
     Set-RunningGames (Get-RunningGames)
-    Write-Log ("Tracker started. games={0} limit={1} warnBefore={2}m poll={3}s" -f `
-        (($script:games | ForEach-Object name) -join ','), (Format-Duration (Get-Limit)), ($script:warnBeforeSec / 60), $script:interval)
+    Write-Log ("Tracker started. games={0} limit={1} remindFrom={2}m before, every {4}m, earlyExtend={5}m before poll={3}s" -f `
+        (($script:games | ForEach-Object name) -join ','), (Format-Duration (Get-Limit)), ($script:warnBeforeSec / 60), $script:interval, ($script:remindEverySec / 60), ($script:preExtendSec / 60))
 
     $poll = New-Object Windows.Forms.Timer
     $poll.Interval = $script:interval * 1000
