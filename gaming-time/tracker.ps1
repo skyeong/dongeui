@@ -8,7 +8,8 @@
    - from 30 minutes before the limit, a reminder toast every 10 minutes (never takes focus)
      and a bottom-right overlay; a game started with 20 minutes or less left offers to ask
      dad for more time up front, so the child is not cut off mid-game,
-   - at the limit (2h) closes all games and shows a fixed, unclosable lock screen,
+   - past the limit a running game is never closed: reminders continue every 10 minutes;
+     a game started after the limit is closed and a fixed, unclosable lock screen asks for dad's code,
    - the child can email dad a reason; the email carries a fresh one-time 6-digit code;
      entering it adds 1 hour (limit 3h -> popup at 2:40, lock at 3:00 with a different message),
    - emails dad when a limit is reached, and sends the child a daily "game diary" email.
@@ -79,6 +80,14 @@ $Msg = @{
     warnTitle    = '{nameCall}, 오늘 게임 시간 {remaining}분 남았어!'
     warnMessage  = '지금까지 {playedKo}  ·  {limit}이 되면 게임이 잠겨요'
     warnHint     = '판이 끝나면 슬슬 마무리하자. 더 하고 싶으면 게임을 다시 켤 때 아빠한테 미리 시간을 받을 수 있어.'
+
+    # Past the limit the game keeps running; reminders continue every 10 minutes.
+    timeUpTitle   = '{nameCall}, 오늘 약속한 게임 시간이 다 됐어!'
+    timeUpMessage = '오늘 {playedKo} 했어  ·  약속한 시간은 {limit}이야'
+    timeUpHint    = '지금 하는 판이 끝나면 스스로 끄는 멋진 모습 보여 줘! 다시 켜려면 아빠 허락이 필요해.'
+    overTitle     = '{nameCall}, 약속한 시간에서 {over}분 지났어'
+    overMessage   = '오늘 {playedKo} 했어  ·  약속한 시간은 {limit}이야'
+    overHint      = '이번 판까지만 하고 끄자. 스스로 멈추는 게 진짜 실력이야! 다시 켜려면 아빠 허락이 필요해.'
 
     # Shown when a game starts with little time left (1:40+ / 2:40+): ask dad for more time up front.
     preTitle     = '{nameCall}, 오늘 게임 시간이 {remaining}분 남았어'
@@ -179,6 +188,7 @@ function Expand-Template([string]$text, [double]$seconds, [double]$limitSec) {
           Replace('{threshold}', (Format-DurationKo $limitSec)).
           Replace('{remaining}', "$remaining").
           Replace('{extra}', "$([int]($script:unlockSec / 60))").
+          Replace('{over}', "$([math]::Max(0, [math]::Floor(($seconds - $limitSec) / 60)))").
           Replace('{nameCall}', (Get-NameCall $script:childName)).
           Replace('{nameCasual}', (Get-NameCasual $script:childName)).
           Replace('{name}', $script:childName)
@@ -304,9 +314,11 @@ function Get-RunningGames {
     , $out.ToArray()
 }
 
-function Stop-AllGames {
+# Closes the given games (by name; all games when none given).
+function Stop-Games([string[]]$names) {
     $killed = New-Object System.Collections.Generic.List[string]
     foreach ($g in $script:games) {
+        if ($names -and $names -notcontains $g.name) { continue }
         foreach ($n in $g.block) {
             foreach ($p in @(Get-Process -Name $n -ErrorAction SilentlyContinue)) {
                 try { $p.Kill(); $killed.Add($p.ProcessName) } catch { }
@@ -392,9 +404,10 @@ function Get-DadEmail { @(Get-Setting $script:cfg 'lock.dadEmail' $script:cfg.em
 # Email to dad when a limit (2h, 3h, ...) is reached.
 function Send-LimitNotice($entry) {
     $kid = Get-NameCasual $script:childName
-    $subject = '[게임 시간] {0} 오늘 게임 {1} 도달 - 게임 잠금' -f $kid, (Format-DurationKo (Get-Limit))
+    $subject = '[게임 시간] {0} 오늘 게임 {1} 도달' -f $kid, (Format-DurationKo (Get-Limit))
     $body = @"
-${kid}의 오늘 게임 시간이 $(Format-DurationKo (Get-Limit))에 도달해서 게임을 잠갔어요.
+${kid}의 오늘 게임 시간이 $(Format-DurationKo (Get-Limit))에 도달했어요.
+하던 게임은 끄지 않고 10분마다 그만하자는 알림을 보내요. 게임을 끈 뒤 다시 켜려면 아빠 허락(번호)이 필요해요.
 
 오늘 게임 기록 (합계 $(Format-DurationKo $entry.seconds))
 $(Get-BreakdownText $entry.games)
@@ -867,7 +880,7 @@ function Update-Overlay {
     } elseif ($live -lt $limit) {
         $d.sub = '{0}분 뒤 게임이 잠겨요' -f [math]::Ceiling(($limit - $live) / 60); $d.color = $C_Warn
     } else {
-        $d.sub = '오늘 게임 시간 끝'; $d.color = $C_Accent
+        $d.sub = '약속 시간 {0}분 지남' -f [math]::Floor(($live - $limit) / 60); $d.color = $C_Accent
     }
     Set-OverlayPosition
     $script:overlay.Invalidate()
@@ -941,14 +954,17 @@ function Show-Greeting([string]$gameName) {
     Write-Log "Greeting shown ($gameName)."
 }
 
-# Every 10 minutes from 30 minutes before the limit (1:30, 1:40, 1:50 / 2:30, 2:40, 2:50).
+# Every 10 minutes from 30 minutes before the limit (1:30, 1:40, 1:50), and on past it
+# (2:00, 2:10, ...): the game is never closed mid-play, the child is asked to stop on their own.
 function Show-Reminder([double]$seconds) {
     $limit = Get-Limit
-    $line1 = Expand-Template (Get-Text 'warnTitle') $seconds $limit
-    $line2 = Expand-Template (Get-Text 'warnMessage') $seconds $limit
-    $line3 = Expand-Template (Get-Text 'warnHint') $seconds $limit
+    $kind = if ($seconds -lt $limit) { 'warn' } elseif ($seconds -lt $limit + 60) { 'timeUp' } else { 'over' }
+    $line1 = Expand-Template (Get-Text "${kind}Title") $seconds $limit
+    $line2 = Expand-Template (Get-Text "${kind}Message") $seconds $limit
+    $line3 = Expand-Template (Get-Text "${kind}Hint") $seconds $limit
     $c2 = if ($limit - $seconds -le 10 * 60) { $C_Accent } else { $C_Warn }
-    Show-Toast $line1 $line2 $line3 $c2 $C_Warn 12
+    $bar = if ($kind -eq 'warn') { $C_Warn } else { $C_Accent }
+    Show-Toast $line1 $line2 $line3 $c2 $bar 12
     Write-Log "Reminder at $(Format-Duration $seconds) (limit $(Format-Duration $limit))."
 }
 
@@ -1415,8 +1431,9 @@ function Invoke-Poll {
 
     $limit = Get-Limit
     $dirty = $false
-    # Reminder toasts every 10 min from 30 min before the limit (1:30, 1:40, 1:50 / 2:30, 2:40, 2:50).
-    if ($e.seconds -ge (Get-WarnAt) -and $e.seconds -lt $limit) {
+    # Reminder toasts every 10 min from 30 min before the limit (1:30, 1:40, 1:50, 2:00, 2:10, ...),
+    # continuing past the limit while a game keeps running.
+    if ($e.seconds -ge (Get-WarnAt)) {
         $slot = (Get-WarnAt) + [math]::Floor(($e.seconds - (Get-WarnAt)) / $script:remindEverySec) * $script:remindEverySec
         if ($slot -gt $e.lastReminder) {
             $e.lastReminder = $slot; $dirty = $true
@@ -1439,23 +1456,30 @@ function Invoke-Poll {
     Invoke-ReportCheck
 }
 
-# Every 2 s: greet newly started games; over the limit, close games and show the lock screen.
+# Every 2 s: greet newly started games. A game that keeps running past the limit is never closed
+# (reminders only); a game *started* after the limit is closed and needs dad's code to start again.
 function Invoke-FastCheck {
+    $now = Get-Date
     $games = Get-RunningGames
-    if ($script:lockEnabled -and $games.Count -gt 0 -and (Get-LiveSeconds) -ge (Get-Limit)) {
-        $killed = Stop-AllGames
-        Write-Log ("Blocked: closed {0} (today {1}, limit {2})." -f ($killed -join ','), (Format-Duration (Get-LiveSeconds)), (Format-Duration (Get-Limit)))
-        Set-RunningGames @()
+    # New = not running at the last check and not seen in the last minute (a game process that
+    # briefly restarts, e.g. Roblox changing servers, still counts as the same session).
+    $new = @($games | Where-Object {
+        $script:runningGames -notcontains $_ -and -not ($script:lastSeen[$_] -and ($now - $script:lastSeen[$_]).TotalSeconds -lt 60) })
+    foreach ($g in $games) { $script:lastSeen[$g] = $now }
+
+    if ($script:lockEnabled -and $new.Count -gt 0 -and (Get-LiveSeconds) -ge (Get-Limit)) {
+        $killed = Stop-Games $new
+        foreach ($g in $new) { $script:lastSeen.Remove($g) }          # a relaunch is new again
+        Write-Log ("Blocked start: closed {0} (today {1}, limit {2})." -f ($killed -join ','), (Format-Duration (Get-LiveSeconds)), (Format-Duration (Get-Limit)))
+        Set-RunningGames @($games | Where-Object { $new -notcontains $_ })
         if (-not $script:lockForm -or $script:lockForm.IsDisposed) { Show-LockScreen } else { $script:lockForm.Activate() }
         return
     }
-    $new = @($games | Where-Object { $script:runningGames -notcontains $_ })
     Set-RunningGames $games
     foreach ($g in $new) {
         $last = $script:lastGreet[$g]
-        # Every launch is greeted; the 1-minute gap only absorbs a process flickering/restarting.
-        if (-not $last -or ((Get-Date) - $last).TotalMinutes -ge 1) {
-            $script:lastGreet[$g] = Get-Date
+        if (-not $last -or ($now - $last).TotalMinutes -ge 1) {
+            $script:lastGreet[$g] = $now
             $live = Get-LiveSeconds
             # Little time left (1:40+ / 2:40+): offer to get more time now instead of being cut off mid-game.
             if ($script:lockEnabled -and $live -ge (Get-Limit) - $script:preExtendSec) {
@@ -1491,6 +1515,7 @@ function Initialize-State($cfg) {
     $script:runningGames   = @()
     $script:running        = $false
     $script:lastGreet      = @{}
+    $script:lastSeen       = @{}
     $usage = Sync-DailyFromChecks          # recover totals from check history (e.g. after a power loss)
     $e = if ($usage.ContainsKey($script:todayKey)) { $usage[$script:todayKey] } else { New-DayEntry }
     $script:todaySeconds   = $e.seconds
@@ -1587,7 +1612,7 @@ if ($TestOverlay) {
     $script:overlay = New-Overlay
     $script:running = $true
     $script:runningGames = @($script:games[0].name)
-    $script:todaySeconds = (Get-Limit) - 20 * 60 + 5        # 1:40 reminder
+    $script:todaySeconds = if ($Minutes) { $Minutes * 60 + 5 } else { (Get-Limit) - 20 * 60 + 5 }   # default: 1:40 reminder
     Show-Reminder $script:todaySeconds
     $ui = New-Object Windows.Forms.Timer; $ui.Interval = 1000
     $ui.Add_Tick({ Update-Overlay }); $ui.Start()
